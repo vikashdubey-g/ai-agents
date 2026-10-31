@@ -1,0 +1,175 @@
+import json
+from pathlib import Path
+
+from strands import Agent, tool
+from strands.models import BedrockModel
+from strands.session.file_session_manager import FileSessionManager
+from strands.agent.conversation_manager import SlidingWindowConversationManager
+
+MENU = {"chai": 20, "coffee": 40, "samosa": 15, "vada pav": 25}
+DATA_FILE = Path(__file__).parent / "chai_data.json"
+
+
+def load_data():
+    """Load stock and orders from the file, or use starting values if there's no file yet."""
+    if DATA_FILE.exists():
+        with open(DATA_FILE) as f:
+            data = json.load(f)
+        return data["stock"], data["orders"]
+    return {"chai": 50, "coffee": 20, "samosa": 10, "vada pav": 5}, []
+
+
+STOCK, ORDERS = load_data()
+
+
+def save_data():
+    """Write the current stock and orders to the file."""
+    with open(DATA_FILE, "w") as f:
+        json.dump({"stock": STOCK, "orders": ORDERS}, f, indent=2)
+
+
+@tool
+def get_menu() -> dict:
+    """Return the cafe menu with prices in INR."""
+    return MENU
+
+
+@tool
+def place_order(items: dict, customer_name: str, confirmed: bool = False) -> dict:
+    """Place a customer's order and reduce the stock.
+    ONLY call with confirmed=True after showing the bill and getting a clear yes.
+    items maps item name to quantity, e.g. {"chai": 2, "samosa": 1}.
+    """
+    if not confirmed:
+        return {"error": "Not confirmed. Show the bill and ask the customer to confirm."}
+
+    bill = calculate_bill(items)
+    if "error" in bill:
+        return bill
+
+    # Loop 1: check stock for every item (change nothing yet)
+    for name, qty in items.items():
+        name = name.lower()
+        if STOCK[name] < qty:
+            return {"error": f"Only {STOCK[name]} {name} left"}
+
+    # Loop 2: all checks passed, so reduce stock
+    for name, qty in items.items():
+        STOCK[name.lower()] -= qty
+
+    # Save the order (runs once, after the loop)
+    order_id = len(ORDERS) + 1
+    ORDERS.append({
+        "order_id": order_id,
+        "customer": customer_name,
+        "items": items,
+        "total_inr": bill["total_inr"],
+    })
+    save_data()
+    return {"order_id": order_id, "total_inr": bill["total_inr"], "status": "placed"}
+
+
+@tool
+def get_order(order_id: int) -> dict:
+    """Look up a placed order by its order ID.
+    Returns the customer name, items, and total in INR.
+    """
+    for order in ORDERS:
+        if order["order_id"] == int(order_id):
+            return order
+    return {"error": f"No order found with ID {order_id}"}
+
+
+@tool
+def check_stock(item: str) -> dict:
+    """Check if item is in stock.
+    Use this before taking an order, or when the customer asks about availability.
+    """
+    name = item.lower()
+    if name not in STOCK:
+        return {"error": f"{name} is not on the menu"}
+    return {"item": name, "left": STOCK[name]}
+
+
+@tool
+def calculate_bill(items: dict) -> dict:
+    """Calculate the total bill.
+     items maps item name to quantity, e.g. {"chai": 2, "samosa": 1}.
+     Discounts: 10% off if subtotal is ₹100 or more, then ₹10 off for the
+     chai-samosa combo (2+ chai and 1+ samosa).
+     """
+    total = 0
+    discounts = []
+    order = {}
+    for name, qty in items.items():
+        name = name.lower()
+        if name not in MENU:
+            return {"error": f"{name} is not on the menu"}
+        if qty < 0:
+            return {"error": "Quantity cannot be negative"}
+        order[name] = qty
+        item_price = qty * MENU[name]
+        total += item_price
+
+    subtotal = total
+    # Apply 10% discount when subtotal is above 100
+    if subtotal >= 100:
+        total *= 0.90
+        discounts.append("10% off on ₹100+")
+
+    # Apply chai-samosa combo discount
+    if order.get("chai", 0) >= 2 and order.get("samosa", 0) >= 1:
+        total -= 10
+        discounts.append("chai-samosa combo")
+    return {
+        "subtotal_inr": subtotal,
+        "discounts": discounts,
+        "total_inr": round(max(0, total)),
+    }
+
+
+model = BedrockModel(model_id="us.anthropic.claude-sonnet-5-5", region_name="us-east-1")
+
+if __name__ == "__main__":
+    table = input("Table number: ").strip()
+    if not table:
+        table = "1"
+
+    session_manager = FileSessionManager(
+        session_id=f"table_{table}",
+        storage_dir=str(Path(__file__).parent / "sessions"),
+    )
+
+    agent = Agent(
+        model=model,
+        system_prompt="""You are a Chai Agent, a friendly and precise chai ordering assistant.
+        What you do: show the menu, check stock, calculate the bill, place orders and look up orders.
+
+        How to work:
+        - Always show menu before taking the orders.
+        - Ask for the quantity for each item.
+        - Politely decline items that are not in the menu.
+        - If a tool returns an error, explain it simply and suggest what to do next.
+        - Keep replies short and scannable.
+
+        Order process (follow these steps in order):
+        1. Check stock and show the bill using calculate_bill.
+        2. If you don't know the customer's name, ask for it. A name is NOT a confirmation.
+        3. Then ask exactly: "Shall I place this order for <total>?" and wait for a clear yes.
+        4. Only then call place_order with confirmed=True.
+        5. Only say the order is placed AFTER place_order returns status "placed", and tell the customer their order ID.
+        Never say an order is confirmed or placed unless place_order succeeded.
+
+        """,
+        tools=[get_menu, calculate_bill, check_stock, get_order, place_order],
+        session_manager=session_manager,
+        conversation_manager=SlidingWindowConversationManager(window_size=20),
+    )
+    print(f"Welcome, table {table}! Type 'exit' to quit.")
+    while True:
+        user = input("\nYou: ").strip()
+        if user == "exit":
+            break
+        if not user:
+            continue
+        agent(user)
