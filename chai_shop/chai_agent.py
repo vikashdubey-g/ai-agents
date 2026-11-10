@@ -21,8 +21,8 @@ class KitchenTicket(BaseModel):
     table: str
     order_id: int
     customer: str
-    items: list[TicketItem]
-    total_inr: int
+    items: list[TicketItem] = Field(min_length=1)
+    total_inr: int = Field(gt=0)
 
 
 def load_data():
@@ -50,7 +50,7 @@ def get_menu() -> dict:
 
 
 @tool
-def place_order(items: dict, customer_name: str, notes:str = "", confirmed: bool = False) -> dict:
+def place_order(items: dict, customer_name: str, notes: str = "", confirmed: bool = False) -> dict:
     """Place a customer's order and reduce the stock.
     ONLY call with confirmed=True after showing the bill and getting a clear yes.
     items maps item name to quantity, e.g. {"chai": 2, "samosa": 1}.
@@ -89,7 +89,7 @@ def place_order(items: dict, customer_name: str, notes:str = "", confirmed: bool
 @tool
 def get_order(order_id: int) -> dict:
     """Look up a placed order by its order ID.
-    Returns the customer name, items, and total in INR.
+    Returns the customer name, items, notes, and total in INR.
     """
     for order in ORDERS:
         if order["order_id"] == int(order_id):
@@ -148,9 +148,11 @@ def calculate_bill(items: dict) -> dict:
 model = BedrockModel(model_id="us.anthropic.claude-sonnet-5-5", region_name="us-east-1")
 
 if __name__ == "__main__":
-    table = input("Table number: ").strip()
-    if not table:
-        table = "1"
+    while True:
+        table = input("Table number: ").strip() or "1"
+        if table.isdigit():
+            break
+        print("Please enter a number, e.g. 5")
 
     session_manager = FileSessionManager(
         session_id=f"table_{table}",
@@ -189,11 +191,29 @@ if __name__ == "__main__":
             break
         if not user:
             continue
-        if user == "/ticket":
-            result = agent(f"Create the kitchen ticket for the most recent placed order at the table {table}."
-                           "Include any special instructions the customer mentioned as notes.",
-                           structured_output_model=KitchenTicket)
-            ticket = result.structured_output
+        if user.startswith("/ticket"):
+            parts = user.split()
+            if len(parts) != 2 or not parts[1].isdigit():
+                print("Usage: /ticket <order_id>   e.g. /ticket 7")
+                continue
+            order_id = parts[1]
+            if not any(o["order_id"] == int(order_id) for o in ORDERS):
+                print(f"No order #{order_id} found.")
+                continue
+
+            try:
+                result = agent(
+                    f"Create the kitchen ticket for order ID {order_id} at table {table}. "
+                    "Use get_order to get the exact customer, items, notes and total. "
+                    "Put the saved notes on the matching items."
+                    "If a note applies to only some of an item, split it into separate lines.",
+                    structured_output_model=KitchenTicket,
+                )
+                ticket = result.structured_output
+            except Exception as e:
+                print(f"\n⚠️ Could not create the ticket: {e}")
+                continue
+
             print("\n===== KITCHEN TICKET =====")
             print(f"Table {ticket.table} | Order #{ticket.order_id} | {ticket.customer}")
             for item in ticket.items:
@@ -201,7 +221,7 @@ if __name__ == "__main__":
                 if item.note:
                     line += f"  ({item.note})"
                 print(line)
-            print(f"Total: {ticket.total_inr}")
-            print("=========================")
+            print(f"Total: ₹{ticket.total_inr}")
+            print("==========================")
             continue
         agent(user)
