@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from pydantic import BaseModel, Field
 
 from strands import Agent, tool
 from strands.models import BedrockModel
@@ -8,6 +9,20 @@ from strands.agent.conversation_manager import SlidingWindowConversationManager
 
 MENU = {"chai": 20, "coffee": 40, "samosa": 15, "vada pav": 25}
 DATA_FILE = Path(__file__).parent / "chai_data.json"
+
+
+class TicketItem(BaseModel):
+    name: str = Field(description="Menu item name, e.g. chai")
+    qty: int = Field(gt=0, description="How many")
+    note: str | None = Field(default=None, description="Special instruction, e.g. 'less sugar'")
+
+
+class KitchenTicket(BaseModel):
+    table: str
+    order_id: int
+    customer: str
+    items: list[TicketItem]
+    total_inr: int
 
 
 def load_data():
@@ -35,10 +50,11 @@ def get_menu() -> dict:
 
 
 @tool
-def place_order(items: dict, customer_name: str, confirmed: bool = False) -> dict:
+def place_order(items: dict, customer_name: str, notes:str = "", confirmed: bool = False) -> dict:
     """Place a customer's order and reduce the stock.
     ONLY call with confirmed=True after showing the bill and getting a clear yes.
     items maps item name to quantity, e.g. {"chai": 2, "samosa": 1}.
+    notes: special requests, e.g. "1 chai less sugar, samosa extra hot"
     """
     if not confirmed:
         return {"error": "Not confirmed. Show the bill and ask the customer to confirm."}
@@ -63,6 +79,7 @@ def place_order(items: dict, customer_name: str, confirmed: bool = False) -> dic
         "order_id": order_id,
         "customer": customer_name,
         "items": items,
+        "notes": notes,
         "total_inr": bill["total_inr"],
     })
     save_data()
@@ -156,7 +173,7 @@ if __name__ == "__main__":
         1. Check stock and show the bill using calculate_bill.
         2. If you don't know the customer's name, ask for it. A name is NOT a confirmation.
         3. Then ask exactly: "Shall I place this order for <total>?" and wait for a clear yes.
-        4. Only then call place_order with confirmed=True.
+        4. Only then call place_order with confirmed=True. Pass any special requests (e.g. less sugar, extra hot) in notes.
         5. Only say the order is placed AFTER place_order returns status "placed", and tell the customer their order ID.
         Never say an order is confirmed or placed unless place_order succeeded.
 
@@ -171,5 +188,20 @@ if __name__ == "__main__":
         if user == "exit":
             break
         if not user:
+            continue
+        if user == "/ticket":
+            result = agent(f"Create the kitchen ticket for the most recent placed order at the table {table}."
+                           "Include any special instructions the customer mentioned as notes.",
+                           structured_output_model=KitchenTicket)
+            ticket = result.structured_output
+            print("\n===== KITCHEN TICKET =====")
+            print(f"Table {ticket.table} | Order #{ticket.order_id} | {ticket.customer}")
+            for item in ticket.items:
+                line = f"- {item.qty} x {item.name}"
+                if item.note:
+                    line += f"  ({item.note})"
+                print(line)
+            print(f"Total: {ticket.total_inr}")
+            print("=========================")
             continue
         agent(user)
