@@ -1,4 +1,4 @@
-from chai_agent import calculate_bill, check_stock, get_order, ORDERS, place_order
+from chai_agent import calculate_bill, check_stock, get_order, ORDERS, place_order,search_knowledge
 
 print(calculate_bill(items={"chai": 2, "samosa": 1}))   # expect 55
 print(calculate_bill(items={"pizza": 1}))               # expect error
@@ -35,3 +35,13 @@ print(place_order(items={"chai": 2, "samosa": 50}, customer_name="Ravi", confirm
 
 print(check_stock(item="chai"))     # expect: SAME as before. Did the failed order touch it?
 print(get_order(order_id=1))        # expect: Vikash's order
+
+
+print(search_knowledge("Is samosa vegan?"))
+print(search_knowledge("do you have wifi"))
+
+print(search_knowledge("Do you have any plant-based snacks?"))
+print(search_knowledge("Is there anything without dairy?"))
+print(search_knowledge("When do you close on Sunday?"))
+print(search_knowledge("Do you have WiFi?"))
+print(search_knowledge("Can I pay with UPI?"))

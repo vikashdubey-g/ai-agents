@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from pydantic import BaseModel, Field
+from embeddings import embed, cosine
 
 from strands import Agent, tool
 from strands.models import BedrockModel
@@ -145,6 +146,31 @@ def calculate_bill(items: dict) -> dict:
     }
 
 
+KNOWLEDGE_FILE = Path(__file__).parent / "cafe_info.md"
+
+# Runs ONCE when the program starts: split the file and embed each section.
+SECTIONS = [s.strip() for s in KNOWLEDGE_FILE.read_text(encoding="utf-8").split("## ") if s.strip()]
+SECTION_VECTORS = [embed(s) for s in SECTIONS]
+
+MIN_SCORE = 0.2
+
+
+@tool
+def search_knowledge(query: str) -> dict:
+    """Search the cafe's information document: ingredients, allergens,
+    vegan/vegetarian, opening hours and payment policies.
+    Use this for any question about these topics. Answer ONLY from what it returns.
+    """
+    q = embed(query)
+    scored = [(cosine(q, v), s) for v, s in zip(SECTION_VECTORS, SECTIONS)]
+    scored.sort(reverse=True)
+    print(f" [search] query={query!r} top={[(round(sc,3), s.splitlines()[0]) for sc, s in scored[:3]]}")
+
+    best = [(sc, s) for sc, s in scored[:3] if sc >= MIN_SCORE]
+    if not best:
+        return {"error": "No information found in the cafe document"}
+    return {"results": [s for sc, s in best]}
+
 model = BedrockModel(model_id="us.anthropic.claude-sonnet-5-5", region_name="us-east-1")
 
 if __name__ == "__main__":
@@ -170,6 +196,9 @@ if __name__ == "__main__":
         - Politely decline items that are not in the menu.
         - If a tool returns an error, explain it simply and suggest what to do next.
         - Keep replies short and scannable.
+        - For questions about ingredients, allergens, vegan/vegetarian, opening hours or payment,
+            use search_knowledge and answer ONLY from its results.
+            If it finds nothing, say you don't know and suggest asking the staff. Never guess.
 
         Order process (follow these steps in order):
         1. Check stock and show the bill using calculate_bill.
@@ -180,7 +209,7 @@ if __name__ == "__main__":
         Never say an order is confirmed or placed unless place_order succeeded.
 
         """,
-        tools=[get_menu, calculate_bill, check_stock, get_order, place_order],
+        tools=[get_menu, calculate_bill, check_stock, get_order, place_order, search_knowledge],
         session_manager=session_manager,
         conversation_manager=SlidingWindowConversationManager(window_size=20),
     )
@@ -205,7 +234,7 @@ if __name__ == "__main__":
                 result = agent(
                     f"Create the kitchen ticket for order ID {order_id} at table {table}. "
                     "Use get_order to get the exact customer, items, notes and total. "
-                    "Put the saved notes on the matching items."
+                    "Put the saved notes on the matching items. "
                     "If a note applies to only some of an item, split it into separate lines.",
                     structured_output_model=KitchenTicket,
                 )
