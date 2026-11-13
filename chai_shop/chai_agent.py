@@ -8,7 +8,7 @@ from strands.models import BedrockModel
 from strands.session.file_session_manager import FileSessionManager
 from strands.agent.conversation_manager import SlidingWindowConversationManager
 
-MENU = {"chai": 20, "coffee": 40, "samosa": 15, "vada pav": 25}
+MENU = {"chai": 20, "coffee": 40, "samosa": 15, "vada pav": 25, "oat milk": 10}
 DATA_FILE = Path(__file__).parent / "chai_data.json"
 
 
@@ -67,15 +67,17 @@ def place_order(items: dict, customer_name: str, notes: str = "", confirmed: boo
     # Loop 1: check stock for every item (change nothing yet)
     for name, qty in items.items():
         name = name.lower()
-        if STOCK[name] < qty:
+        if name in STOCK and STOCK[name] < qty:
             return {"error": f"Only {STOCK[name]} {name} left"}
 
     # Loop 2: all checks passed, so reduce stock
     for name, qty in items.items():
-        STOCK[name.lower()] -= qty
+        name = name.lower()
+        if name in STOCK:
+            STOCK[name] -= qty
 
     # Save the order (runs once, after the loop)
-    order_id = len(ORDERS) + 1
+    order_id = max((o["order_id"] for o in ORDERS), default=0) + 1
     ORDERS.append({
         "order_id": order_id,
         "customer": customer_name,
@@ -104,8 +106,10 @@ def check_stock(item: str) -> dict:
     Use this before taking an order, or when the customer asks about availability.
     """
     name = item.lower()
-    if name not in STOCK:
+    if name not in MENU:
         return {"error": f"{name} is not on the menu"}
+    if name not in STOCK:
+        return {"item": name, "available": True, "note": "Add-on, always available"}
     return {"item": name, "left": STOCK[name]}
 
 
@@ -164,14 +168,67 @@ def search_knowledge(query: str) -> dict:
     q = embed(query)
     scored = [(cosine(q, v), s) for v, s in zip(SECTION_VECTORS, SECTIONS)]
     scored.sort(reverse=True)
-    print(f" [search] query={query!r} top={[(round(sc,3), s.splitlines()[0]) for sc, s in scored[:3]]}")
+    print(f" [search] query={query!r} top={[(round(sc, 3), s.splitlines()[0]) for sc, s in scored[:3]]}")
 
     best = [(sc, s) for sc, s in scored[:3] if sc >= MIN_SCORE]
     if not best:
         return {"error": "No information found in the cafe document"}
     return {"results": [s for sc, s in best]}
 
+
 model = BedrockModel(model_id="us.anthropic.claude-sonnet-5-5", region_name="us-east-1")
+
+INFO_PROMPT = """You are the cafe's information specialist.
+You answer questions about ingredients, allergens, vegan/vegetarian, opening hours, and payment.
+Always use search_knowledge and answer ONLY from its results.
+If nothing is found, say you don't know and suggest asking the staff. Never guess.
+Keep answers short.
+"""
+
+
+@tool
+def info_specialist(question: str) -> str:
+    """Ask the cafe's information specialist about ingredients, allergens,
+    dietary needs (vegan, dairy-free), opening hours and payment.
+    Pass a complete question, e.g. "Is the samosa vegan?"
+    """
+    print(f"  [manager -> info_specialist] {question!r}")
+    specialist = Agent(
+        model=model,
+        system_prompt=INFO_PROMPT,
+        tools=[search_knowledge],
+        callback_handler=None,
+    )
+    specialist_result = specialist(question)
+    print(f" [info_specialist used tools] {list(specialist_result.metrics.tool_metrics)}")
+    return str(specialist_result)
+
+
+ADVISOR_PROMPT = """You are the cafe's menu advisor.
+You suggest what to order for the customer's budget and number of people.
+- Use get_menu to see items and prices, and check_stock to make sure items are available.
+- ALWAYS check the final price of each suggestion with calculate_bill. Never do maths by yourself.
+- For dietary needs (vegan, dairy-free), use search_knowledge and trust ONLY its results.
+- Suggest 1-3 options with their exact totals. Never place orders.
+"""
+
+
+@tool
+def menu_advisor(request: str) -> str:
+    """Get order suggestions for a budget or group, e.g. 'what can 2 people get for 60?'.
+    Pass a complete request including budget, number of people and any dietary needs.
+    """
+    print(f"  [manager -> menu_advisor] {request!r}")
+    advisor = Agent(
+        model=model,
+        system_prompt=ADVISOR_PROMPT,
+        tools=[search_knowledge, get_menu, calculate_bill, check_stock],
+        callback_handler=None,
+    )
+    advisor_result = advisor(request)
+    print(f" [menu_advisor used tools] {list(advisor_result.metrics.tool_metrics)}")
+    return str(advisor_result)
+
 
 if __name__ == "__main__":
     while True:
@@ -197,9 +254,9 @@ if __name__ == "__main__":
         - If a tool returns an error, explain it simply and suggest what to do next.
         - Keep replies short and scannable.
         - For questions about ingredients, allergens, vegan/vegetarian, opening hours or payment,
-            use search_knowledge and answer ONLY from its results.
-            If it finds nothing, say you don't know and suggest asking the staff. Never guess.
-
+            ask info_specialist and pass on its answer. Do not answer these yourself.
+        - For suggestions within a budget or for a group, ask menu_advisor and pass on its answer.
+        
         Order process (follow these steps in order):
         1. Check stock and show the bill using calculate_bill.
         2. If you don't know the customer's name, ask for it. A name is NOT a confirmation.
@@ -209,7 +266,7 @@ if __name__ == "__main__":
         Never say an order is confirmed or placed unless place_order succeeded.
 
         """,
-        tools=[get_menu, calculate_bill, check_stock, get_order, place_order, search_knowledge],
+        tools=[get_menu, calculate_bill, check_stock, get_order, place_order, info_specialist, menu_advisor],
         session_manager=session_manager,
         conversation_manager=SlidingWindowConversationManager(window_size=20),
     )
